@@ -172,6 +172,7 @@
           }
         },
         syncStatus: "syncing", // 'synced' | 'syncing' | 'offline'
+        hasSyncedCloudOnce: false,
         darkMode: false,
         student: null, // { name, classId, className, loggedInAt }
         completedChapters: {}, // { chapterId: true }
@@ -620,53 +621,53 @@
           const data = await resp.json();
           if (data && typeof data === "object") {
             hydrateDbObject(data);
-            const seeded = ensureDefaultClassesIfEmpty();
+            state.hasSyncedCloudOnce = true;
+            ensureDefaultClassesIfEmpty();
             reconcileStudentSession();
             saveCacheDb();
 
-            // Auto-register existing logged-in student or refresh their live active status
-            let needPush = seeded;
+            // Update student presence safely without ever overwriting chapters/exams
             if (state.student && !isStudentExpelled(state.student.name)) {
               const norm = normalizeStudentName(state.student.name);
               const existingStu = state.db.students.find(s => s.normName === norm);
               if (!existingStu) {
                 const resolved = resolveStudentClass(state.student, state.db.classes) || { id: state.student.classId, name: state.student.className };
                 recordStudentLoginInDb(state.student.name, resolved, state.student.loggedInAt);
-                needPush = true;
+                postStudentAction({
+                  action: "studentLogin",
+                  student: { name: state.student.name, classId: resolved.id, className: resolved.name }
+                });
               } else {
                 const lastActiveMs = existingStu.lastActiveAt ? Date.parse(existingStu.lastActiveAt) : 0;
                 if (!existingStu.isOnline || (Date.now() - lastActiveMs) > 2 * 60 * 1000) {
                   existingStu.isOnline = true;
                   existingStu.lastActiveAt = new Date().toISOString();
-                  needPush = true;
+                  postStudentAction({
+                    action: "studentPresence",
+                    student: { name: state.student.name, isOnline: true }
+                  });
                 }
               }
-            }
-            if (needPush) {
-              await pushAllToCloud(true);
             }
           }
           state.syncStatus = "synced";
           if (showNotification) showToast("Synced with cloud database.", "success");
         } catch (err) {
-          ensureDefaultClassesIfEmpty();
-          reconcileStudentSession();
           state.syncStatus = "offline";
-          if (showNotification) showToast("Using offline cache. Check internet connection.", "warning");
+          if (showNotification) showToast("Offline mode: using cached data.", "warning");
         }
-
-        // Enforce expulsion immediately if active student was expelled by Master
-        if (state.student && !state.masterAuthed && isStudentExpelled(state.student.name)) {
-          stopExamTimer();
-          state.activeExam = null;
-          state.view = "expelled";
-        } else if (state.view === "expelled" && state.student && !isStudentExpelled(state.student.name)) {
-          state.view = "home";
+        updateSyncBadge();
+        if (state.view !== "exam") {
+          applyRouteFromHash();
         }
-        render();
       }
 
-      async function pushAllToCloud(silent) {
+      async function pushAllToCloud(silent, forceRestore) {
+        if (!state.masterAuthed) return;
+        if (!state.hasSyncedCloudOnce && !forceRestore) {
+          if (!silent) showToast("Syncing from cloud first—please tap Sync and try again.", "warning");
+          return;
+        }
         saveCacheDb();
         state.syncStatus = "syncing";
         updateSyncBadge();
@@ -685,6 +686,18 @@
           updateSyncBadge();
           if (!silent) showToast("Saved locally. Cloud sync failed.", "warning");
         }
+      }
+
+      // Student-safe partial cloud updates (never touches chapters, exams, or settings)
+      async function postStudentAction(payload) {
+        saveCacheDb();
+        try {
+          await fetch(CLOUD_API_URL, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify(payload)
+          });
+        } catch (err) {}
       }
 
       async function pushResultToCloud(resultObj) {
@@ -1345,7 +1358,10 @@
           };
           saveLocalSession();
           recordStudentLoginInDb(name, cls);
-          pushAllToCloud(true);
+          postStudentAction({
+            action: "studentLogin",
+            student: { name, classId: cls.id, className: cls.name }
+          });
           state.homeTab = "chapters";
           navigateToHash("#home");
         };
@@ -2592,6 +2608,23 @@
               <span class="toggle-thumb"></span>
             </button>
           </div>
+
+          <div class="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm space-y-3.5">
+            <div>
+              <h2 class="text-sm font-extrabold text-slate-900">Database Backup &amp; Restore</h2>
+              <p class="text-xs text-slate-500 mt-0.5">Download a safe backup of all chapters, exams &amp; results, or restore a previous <code class="font-mono-code">edumaster_cloud_db.json</code> file from Google Drive.</p>
+            </div>
+            <div class="flex flex-wrap gap-2.5">
+              <button onclick="window.portal.downloadBackupJson()"
+                class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold">
+                Download Backup (.json)
+              </button>
+              <label class="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer">
+                Restore from Backup File
+                <input type="file" accept=".json,application/json,text/plain,*/*" onchange="window.portal.handleRestoreBackupFile(event)" class="hidden" />
+              </label>
+            </div>
+          </div>
         `;
       }
 
@@ -2905,8 +2938,7 @@
         document.getElementById("md-send").onclick = async () => {
           const q = (document.getElementById("modal-doubt-q").value || "").trim();
           if (!q) { showToast("Please type your doubt.", "warning"); return; }
-          state.db.doubts = state.db.doubts || [];
-          state.db.doubts.unshift({
+          const newDoubt = {
             id: uid("dbt"),
             studentName: state.student.name,
             classId: state.student.classId,
@@ -2916,9 +2948,11 @@
             reply: "",
             createdAt: new Date().toISOString(),
             repliedAt: ""
-          });
+          };
+          state.db.doubts = state.db.doubts || [];
+          state.db.doubts.unshift(newDoubt);
           closeModal();
-          await pushAllToCloud(true);
+          await postStudentAction({ action: "addDoubt", doubt: newDoubt });
           showToast("Doubt sent to your teacher!", "success");
         };
       }
@@ -3441,8 +3475,7 @@
           const topic = (document.getElementById("student-doubt-topic").value || "").trim() || "General";
           const q = (document.getElementById("student-doubt-text").value || "").trim();
           if (!q) { showToast("Please type your doubt first.", "warning"); return; }
-          state.db.doubts = state.db.doubts || [];
-          state.db.doubts.unshift({
+          const newDoubt = {
             id: uid("dbt"),
             studentName: state.student.name,
             classId: state.student.classId,
@@ -3452,9 +3485,11 @@
             reply: "",
             createdAt: new Date().toISOString(),
             repliedAt: ""
-          });
+          };
+          state.db.doubts = state.db.doubts || [];
+          state.db.doubts.unshift(newDoubt);
           render();
-          await pushAllToCloud(true);
+          await postStudentAction({ action: "addDoubt", doubt: newDoubt });
           showToast("Doubt sent to your teacher!", "success");
         },
 
@@ -3533,7 +3568,10 @@
         },
 
         forceLogout() {
-          if (markStudentPresence(false)) pushAllToCloud(true);
+          const stuName = state.student ? state.student.name : "";
+          if (markStudentPresence(false) && stuName) {
+            postStudentAction({ action: "studentPresence", student: { name: stuName, isOnline: false } });
+          }
           state.student = null;
           saveLocalSession();
           navigateToHash("#login");
@@ -3545,7 +3583,10 @@
             "You will be returned to the Student Login screen.",
             "Logout",
             () => {
-              if (markStudentPresence(false)) pushAllToCloud(true);
+              const stuName = state.student ? state.student.name : "";
+              if (markStudentPresence(false) && stuName) {
+                postStudentAction({ action: "studentPresence", student: { name: stuName, isOnline: false } });
+              }
               state.student = null;
               saveLocalSession();
               navigateToHash("#login");
@@ -3817,6 +3858,42 @@
           a.remove();
           URL.revokeObjectURL(url);
           showToast("Exported CSV!", "success");
+        },
+
+        downloadBackupJson() {
+          const blob = new Blob([JSON.stringify(state.db, null, 2)], { type: "application/json;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "edumaster-backup-" + new Date().toISOString().slice(0, 10) + ".json";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          showToast("Backup JSON downloaded!", "success");
+        },
+
+        handleRestoreBackupFile(ev) {
+          const file = ev.target.files && ev.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = async () => {
+            try {
+              const parsed = JSON.parse(String(reader.result || ""));
+              if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.classes)) {
+                showToast("Invalid backup file format.", "error");
+                return;
+              }
+              hydrateDbObject(parsed);
+              state.hasSyncedCloudOnce = true;
+              render();
+              await pushAllToCloud(false, true);
+              showToast("Backup restored to cloud (" + state.db.chapters.length + " chapters, " + state.db.exams.length + " exams)!", "success");
+            } catch (e) {
+              showToast("Could not read JSON backup file.", "error");
+            }
+          };
+          reader.readAsText(file);
         }
       };
 
